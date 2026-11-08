@@ -654,7 +654,7 @@ public:
      * @brief Request worker affinity; the calling thread is not bound.
      * @param mask CPU bits, e.g. (UINT64_C(1) << 6) | (UINT64_C(1) << 7); 0 restores defaults.
      * @return 0 if accepted, or an argument/platform error.
-     * @note Use sys::selectCpuMask() to select CPUs. Applied asynchronously; failures are logged.
+     * @note Applied asynchronously; failures are logged.
      */
     int setAffinity(uint64_t mask = 0) { return au_flow_set_affinity_mask(mask); }
 

@@ -115,40 +115,45 @@ AU_API int getOnlineCpuCount() noexcept;
 /// Empty string on query or allocation failure.
 AU_API std::string getCpuModelName() noexcept;
 
-/// Select the fastest or slowest currently allowed CPUs using cpu_capacity.
-enum class CpuClass
-{
-    kPerformance,
-    kPowerSaving
-};
-
 /**
- * @brief Select allowed CPUs 0..63 by capacity without changing thread affinity.
- * @param cpuClass Performance selects the highest capacity, powersaving the lowest.
- * @param[out] mask Selected CPU bits, or 0 on failure.
- * @return 0 on success, or an argument/platform error; unsupported platforms return kErrorNotSupported.
- * @note Capacities are cached; the calling thread's allowed CPUs are queried each time.
- *       Missing capacity data treats CPUs equally. Pass the mask to au::flow::Flow::setAffinity().
- */
-AU_API int selectCpuMask(CpuClass cpuClass, uint64_t& mask) noexcept;
-
-/**
- * @brief Query the calling thread's current CPU affinity.
- * @param cpus Output buffer; null with capacity=0 queries the required size only.
- * @param capacity Number of entries available in cpus.
- * @param[out] count Required entries, or 0 on query failure.
- * @return 0 on success, kErrorOutOfRange for a short buffer, or an argument/platform error.
- * @note Does not cache the allowed set. Unsupported platforms return kErrorNotSupported.
+ * @brief Get the list of CPUs the calling thread is currently allowed to run on.
+ *
+ * Call first with `cpus = nullptr` and `capacity = 0` to query how many CPU IDs are
+ * in the affinity set, then allocate a buffer of at least `count` elements and call
+ * again to fill the CPU IDs.
+ *
+ * @param[out] cpus Output array receiving allowed CPU IDs, or `nullptr` when `capacity == 0`.
+ * @param capacity Maximum number of elements that `cpus` can hold.
+ * @param[out] count Actual number of allowed CPUs (set to 0 on query failure).
+ * @return 0 on success, or an error code (`kErrorOutOfRange` if `capacity < count`).
+ *
+ * @code
+ * // Step 1: Query the number of allowed CPUs.
+ * std::size_t count = 0;
+ * if (au::sys::getThreadAffinity(nullptr, 0, count) == au::err::kSuccess && count > 0) {
+ *     // Step 2: Allocate buffer and retrieve the CPU IDs.
+ *     std::vector<uint32_t> cpus(count);
+ *     au::sys::getThreadAffinity(cpus.data(), cpus.size(), count);
+ * }
+ * @endcode
  */
 AU_API int getThreadAffinity(uint32_t* cpus, std::size_t capacity, std::size_t& count) noexcept;
 
 /**
- * @brief Bind the calling thread to the supplied CPUs.
- * @param cpus Non-null CPU-ID array, borrowed only for this call.
- * @param count Number of CPU IDs; must be nonzero.
- * @return 0 if the OS accepts the request, or an argument/platform error.
- * @note Query actual binding with getThreadAffinity(); OS restrictions may narrow the set.
- *       To restore a previous binding, save its CPU list and apply it again.
+ * @brief Restrict the calling thread to run only on the specified CPUs.
+ *
+ * Applies the given CPU ID list to the calling thread via the OS scheduler.
+ * To restore the previous affinity later, save the initial CPU list with
+ * `getThreadAffinity()` before rebinding and pass that list back to `setThreadAffinity()`.
+ *
+ * @param cpus Non-null array of target CPU IDs (borrowed only for the duration of the call).
+ * @param count Number of CPU IDs in `cpus` (must be greater than 0).
+ * @return 0 on success, or an error code.
+ *
+ * @code
+ * const uint32_t bigCores[] = {4, 5, 6, 7};
+ * au::sys::setThreadAffinity(bigCores, 4);
+ * @endcode
  */
 AU_API int setThreadAffinity(const uint32_t* cpus, std::size_t count) noexcept;
 

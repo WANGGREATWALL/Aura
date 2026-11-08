@@ -1,13 +1,11 @@
 #include "sys/xsystem.h"
 
-#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
-#include <new>
 #include <string>
 #include <thread>
 
@@ -258,55 +256,6 @@ int setThreadAffinity(const uint32_t* cpus, std::size_t count) noexcept
         CPU_SET(cpus[i], &set);
     }
     return sched_setaffinity(0, sizeof(set), &set) ? err::kErrorPlatformAPI : 0;
-#else
-    return err::kErrorNotSupported;
-#endif
-}
-
-int selectCpuMask(CpuClass cpuClass, uint64_t& mask) noexcept
-{
-    mask = 0;
-    if (cpuClass != CpuClass::kPerformance && cpuClass != CpuClass::kPowerSaving)
-        return err::kErrorInvalidParam;
-#if AU_OS_LINUX || AU_OS_ANDROID
-    try {
-        // Only static capacities are cached; affinity and online CPUs are queried below.
-        static const std::array<unsigned, 64> capacities = [] {
-            std::array<unsigned, 64> values{};
-            for (unsigned cpu = 0; cpu < values.size(); ++cpu) {
-                std::ifstream input("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity");
-                unsigned      capacity = 0;
-                if (input >> capacity && capacity)
-                    values[cpu] = capacity;
-            }
-            return values;
-        }();
-        cpu_set_t allowed;
-        if (sched_getaffinity(0, sizeof(allowed), &allowed))
-            return err::kErrorPlatformAPI;
-        bool classified = true;
-        for (unsigned cpu = 0; cpu < capacities.size(); ++cpu)
-            if (CPU_ISSET(cpu, &allowed) && !capacities[cpu])
-                classified = false;
-        unsigned best = cpuClass == CpuClass::kPerformance ? 0 : UINT32_MAX;
-        for (unsigned cpu = 0; cpu < capacities.size(); ++cpu) {
-            if (!CPU_ISSET(cpu, &allowed))
-                continue;
-            const unsigned capacity = classified ? capacities[cpu] : 1024;
-            if ((cpuClass == CpuClass::kPerformance && capacity > best) ||
-                (cpuClass == CpuClass::kPowerSaving && capacity < best)) {
-                best = capacity;
-                mask = 0;
-            }
-            if (capacity == best)
-                mask |= UINT64_C(1) << cpu;
-        }
-        return mask ? 0 : err::kErrorPlatformAPI;
-    } catch (const std::bad_alloc&) {
-        return err::kErrorNoMemory;
-    } catch (...) {
-        return err::kErrorPlatformAPI;
-    }
 #else
     return err::kErrorNotSupported;
 #endif

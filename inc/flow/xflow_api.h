@@ -184,7 +184,7 @@ AU_API int au_flow_wait_all(void) XFLOW_NOEXCEPT;
  *       A task calling this function keeps its current affinity until then; use the platform
  *       affinity API if the calling thread itself must be rebound immediately.
  *       Requested CPUs must belong to the scheduler's initial allowed set. OS application
- *       failures are logged; set again to retry. Use sys helpers to select CPUs.
+ *       failures are logged; set again to retry.
  */
 AU_API int au_flow_set_affinity_mask(uint64_t mask) XFLOW_NOEXCEPT;
 

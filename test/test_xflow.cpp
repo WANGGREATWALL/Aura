@@ -1446,13 +1446,6 @@ TEST_F(XFlow, CpuAffinity)
         mFlow.parallelFor(1, 1, [](size_t, size_t) {});
         ASSERT_EQ(au::sys::getThreadAffinity(after.data(), after.size(), count), 0);
         EXPECT_EQ(before, after);
-        for (auto type : {au::sys::CpuClass::kPerformance, au::sys::CpuClass::kPowerSaving}) {
-            uint64_t mask = 0;
-            ASSERT_EQ(au::sys::selectCpuMask(type, mask), 0);
-            EXPECT_NE(mask, 0u);
-            EXPECT_EQ(mask & ~allowed, 0u);
-            EXPECT_EQ(mFlow.setAffinity(mask), 0);
-        }
         if (~allowed) {
             const auto outside = ~allowed & (allowed + 1);
             EXPECT_EQ(mFlow.setAffinity(outside), au::err::kErrorInvalidParam);
