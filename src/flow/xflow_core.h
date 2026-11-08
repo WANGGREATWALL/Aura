@@ -85,20 +85,29 @@ struct TileJob
     std::atomic<std::size_t> mNextTileIndex{0};
 
     // Core::mMutex protects helper registration, departure and the caller's completion check.
-    std::size_t   mActiveHelpers = 0;
-    std::size_t   mRange;
-    std::size_t   mTile;
-    std::size_t   mTileCount;
-    XFlowTileExFn mFunction;
-    void*         mData;
-    TileJob*      mNextJob = nullptr;
+    std::size_t mActiveHelpers = 0;
+    std::size_t mRange;
+    std::size_t mTile;
+    std::size_t mTileCount;
+    XFlowTileFn mFunction;
+    void*       mData;
+    TileJob*    mNextJob = nullptr;
 
     void run(std::size_t workerIndex) noexcept;
+};
+
+struct SubmitFailure
+{
+    const char* mReason = nullptr;  // String literal; null means no new diagnostic.
+    NodePtr     mTask;
 };
 
 // mMutex serializes graph edits, state transitions and worker/tile bookkeeping.
 // Node mutexes protect public queries and payload commit; state writes hold both.
 // Lock order: Core::mMutex -> node mutex. User callbacks and final owners are released outside both.
+// Decide diagnostics where the reason is known; print outside scheduler/node locks.
+// Do not repeat saved build errors or log business-result propagation and normal polls.
+// Warn: recoverable fallback; Error: misuse/exception; Fatal: followed by termination.
 struct Core
 {
     std::mutex                           mMutex;
@@ -135,7 +144,10 @@ struct Core
     // Follow predecessor links; optionally include runtime wait and nested execution edges.
     bool reaches(Node* from, Node* target, bool includeRuntimeEdges = false);
     int  addDependency(const NodePtr& predecessor, const NodePtr& successor);
-    int  submit(const NodePtr& root);
+
+    // Optional output starts empty; its task must be released outside mMutex.
+    // Describe new failures for logging after unlock; stored build errors stay quiet.
+    int  submit(const NodePtr& root, SubmitFailure* failure = nullptr);
     void growWorkers();
 
     // Requires mMutex and node->mMutex; public queries read mState under the node lock.
