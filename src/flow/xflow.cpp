@@ -18,9 +18,10 @@ thread_local Node*         gCurrentTask              = nullptr;
 thread_local std::size_t   gWorkerIndex              = 0;
 thread_local unsigned      gTileDepth                = 0;
 thread_local unsigned      gTaskDepth                = 0;
+thread_local unsigned      gCleanupDepth             = 0;
 thread_local std::uint64_t gAttemptedAffinityVersion = 0;
 
-bool insideTaskOrTile() noexcept { return gCurrentTask || gTileDepth; }
+bool insideSchedulerCallback() noexcept { return gCurrentTask || gTileDepth || gCleanupDepth; }
 
 // Called only from an active catch, after scheduler/node locks have unwound.
 int reportException(const char* context, au::log::Level level = au::log::Level::Error) noexcept
@@ -72,7 +73,7 @@ void reserveOne(std::vector<NodePtr>& values)
 std::unique_lock<std::mutex> submissionLock(Core& runtime)
 {
     std::unique_lock<std::mutex> lock(runtime.mMutex);
-    runtime.mChanged.wait(lock, [&] { return !runtime.mReleasing || insideTaskOrTile(); });
+    runtime.mChanged.wait(lock, [&] { return !runtime.mReleasing || insideSchedulerCallback(); });
     return lock;
 }
 
@@ -117,7 +118,7 @@ Core::~Core()
     std::unique_lock<std::mutex> lock(mMutex);
     mChanged.wait(lock, [&] { return !mReleasing; });
     mClosing = true;
-    mChanged.wait(lock, [&] { return mAccepted.empty() && !mTileCallers; });
+    mChanged.wait(lock, [&] { return mAccepted.empty() && !mTileCallers && !mActiveCleanups; });
     mStop = true;
     mChanged.notify_all();
     lock.unlock();
@@ -217,12 +218,15 @@ void Core::enqueueReady(Node* node)
     mReadyTail = node;
 }
 
-void Core::growWorkers()
+void Core::growWorkers(std::size_t desiredIdle)
 {
-    if (!mIdleWorkerCount && mWorkerCount < mThreads.size()) {
+    if (desiredIdle <= mIdleWorkerCount)
+        return;
+    const auto toSpawn = std::min(desiredIdle - mIdleWorkerCount, mThreads.size() - mWorkerCount);
+    const auto target  = mWorkerCount + toSpawn;
+    for (; mWorkerCount < target; ++mWorkerCount) {
         const auto workerIndex = mWorkerCount + 1;
         mThreads[mWorkerCount] = std::thread([this, workerIndex] { workerLoop(workerIndex); });
-        ++mWorkerCount;
     }
 }
 
@@ -259,9 +263,8 @@ int Core::submit(const NodePtr& root, SubmitFailure* failure)
             stack.insert(stack.end(), task->mPredecessors.begin(), task->mPredecessors.end());
         }
     }
-    // During final shutdown, reject new external submissions but let running tasks
-    // and tile callbacks enqueue the work they need to finish.
-    if (mClosing && !insideTaskOrTile()) {
+    // During final shutdown, only scheduler callbacks can submit work.
+    if (mClosing && !insideSchedulerCallback()) {
         if (failure)
             *failure = {"runtime closing", root};
         return au::err::kErrorStateInvalid;
@@ -402,6 +405,31 @@ bool Core::helpOne(std::unique_lock<std::mutex>& lock)
         predecessors.swap(task->mPredecessors);
     }
 
+    // A last owner can run a user deleter before propagation is complete or after the task is unlinked.
+    struct CompletionCleanup
+    {
+        Core&                         mCore;
+        std::unique_lock<std::mutex>& mLock;
+
+        CompletionCleanup(Core& core, std::unique_lock<std::mutex>& lock) : mCore(core), mLock(lock)
+        {
+            ++mCore.mActiveCleanups;
+            ++gCleanupDepth;
+        }
+
+        CompletionCleanup(const CompletionCleanup&)            = delete;
+        CompletionCleanup& operator=(const CompletionCleanup&) = delete;
+
+        ~CompletionCleanup()
+        {
+            --gCleanupDepth;
+            if (!mLock.owns_lock())
+                mLock.lock();
+            if (--mCore.mActiveCleanups == 0 && (mCore.mReleasing || mCore.mClosing))
+                mCore.mChanged.notify_all();
+        }
+    } cleanup(*this, lock);
+
     for (auto& weakSuccessor : successors) {
         auto successor = weakSuccessor.lock();
         if (!successor)
@@ -462,7 +490,9 @@ int Core::wait(const NodePtr& task)
         return au::err::kErrorStateInvalid;
     }
     const char* reason = nullptr;
-    if (gTileDepth)
+    if (gCleanupDepth)
+        reason = "wait from scheduler cleanup";
+    else if (gTileDepth)
         reason = "wait from tile callback";
     else if (gTaskDepth >= kMaxTaskDepth)
         reason = "task nesting limit";
@@ -507,15 +537,13 @@ void Core::runTiles(TileJob& job)
     if (job.mTileCount > 1) {
         job.mNextJob    = mActiveTileJobs;
         mActiveTileJobs = &job;
-        for (std::size_t i = 0; i < kMaxTileHelpers; ++i) {
-            try {
-                growWorkers();
-            } catch (...) {
-                // Helpers are optional; the caller still processes the remaining tiles.
-                break;
-            }
-            mChanged.notify_one();
+        try {
+            growWorkers(std::min(kMaxTileHelpers, job.mTileCount - 1));
+        } catch (...) {
+            // Helpers are optional; the caller still processes the remaining tiles.
         }
+        // External task waiters share this CV and cannot help with tiles.
+        mChanged.notify_all();
     }
 
     lock.unlock();
@@ -534,12 +562,17 @@ void Core::runTiles(TileJob& job)
     mChanged.notify_all();
 }
 
+void Core::drain(std::unique_lock<std::mutex>& lock, bool includeCleanups)
+{
+    while (!mAccepted.empty() || mTileCallers || (includeCleanups && mActiveCleanups))
+        if (!helpOne(lock))
+            mChanged.wait(lock);
+}
+
 int Core::waitAll()
 {
     std::unique_lock<std::mutex> lock(mMutex);
-    while (!mAccepted.empty() || mTileCallers)
-        if (!helpOne(lock))
-            mChanged.wait(lock);
+    drain(lock, false);
     return au::err::kSuccess;
 }
 
@@ -551,13 +584,14 @@ int Core::releaseWorkers()
     if (mClosing)
         return au::err::kErrorStateInvalid;
     mReleasing = true;
-    lock.unlock();
-    const int error = boundary(__func__, [&]() -> int { return waitAll(); });
-    lock.lock();
-    if (error) {
+    try {
+        drain(lock, true);
+    } catch (...) {
+        if (!lock.owns_lock())
+            lock.lock();
         mReleasing = false;
         mChanged.notify_all();
-        return error;
+        throw;
     }
     mStop = true;
     mChanged.notify_all();
@@ -819,8 +853,8 @@ void au_flow_parallel_for(size_t range, size_t tile, XFlowTileFn fn, void* data)
 int au_flow_wait_all() noexcept
 {
     return au::flow::detail::boundary(__func__, []() -> int {
-        if (au::flow::detail::insideTaskOrTile()) {
-            XLOG_E("flow [au_flow_wait_all]: cannot drain from a task or tile callback\n");
+        if (au::flow::detail::insideSchedulerCallback()) {
+            XLOG_E("flow [au_flow_wait_all]: cannot drain from a task, tile, or scheduler cleanup callback\n");
             return au::err::kErrorFlowWouldDeadlock;
         }
         return au::flow::detail::core().waitAll();
@@ -829,11 +863,11 @@ int au_flow_wait_all() noexcept
 
 int au_flow_release_workers() noexcept
 {
-    // Tasks/tiles cannot drain themselves. A worker may also run a payload deleter outside
-    // task context; it must not join its own thread then either.
-    if (au::flow::detail::insideTaskOrTile() || au::flow::detail::gWorkerIndex) {
-        XLOG_E("flow [au_flow_release_workers]: cannot drain from a task/tile or join the calling worker, worker=%zu\n",
-               au::flow::detail::gWorkerIndex);
+    if (au::flow::detail::insideSchedulerCallback() || au::flow::detail::gWorkerIndex) {
+        XLOG_E(
+            "flow [au_flow_release_workers]: cannot drain from a scheduler callback or join the calling worker, "
+            "worker=%zu\n",
+            au::flow::detail::gWorkerIndex);
         return au::err::kErrorFlowWouldDeadlock;
     }
     return au::flow::detail::boundary(__func__, []() -> int { return au::flow::detail::core().releaseWorkers(); });

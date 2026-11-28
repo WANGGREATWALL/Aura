@@ -315,6 +315,7 @@ public:
      * @return Task result, a saved creation/enqueue error, or a wait error.
      * @note May execute other ready tasks, without tracking device completion.
      *       Unsubmitted tasks return kErrorStateInvalid or their saved build error.
+     *       Tile and scheduler cleanup callbacks get kErrorFlowWouldDeadlock for accepted but unfinished tasks.
      */
     int wait() const { return mError ? mError : au_flow_wait_task(mHandle); }
 

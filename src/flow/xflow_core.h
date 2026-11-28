@@ -120,6 +120,7 @@ struct Core
     std::size_t                          mWorkerCount     = 0;
     std::size_t                          mIdleWorkerCount = 0;
     std::size_t                          mTileCallers     = 0;
+    std::size_t                          mActiveCleanups  = 0;
 
     bool mClosing   = false;
     bool mStop      = false;
@@ -148,7 +149,7 @@ struct Core
     // Optional output starts empty; its task must be released outside mMutex.
     // Describe new failures for logging after unlock; stored build errors stay quiet.
     int  submit(const NodePtr& root, SubmitFailure* failure = nullptr);
-    void growWorkers();
+    void growWorkers(std::size_t desiredIdle = 1);
 
     // Requires mMutex and node->mMutex; public queries read mState under the node lock.
     void enqueueReady(Node* node);
@@ -156,16 +157,17 @@ struct Core
     // Find a job with a free helper slot and potentially unclaimed tiles.
     TileJob* findTileJobToHelp();
 
-    // Both require the supplied lock on entry and return; may unlock for OS/user work.
+    // Require the supplied lock on entry and return; may unlock for OS/user work.
     void applyAffinity(std::unique_lock<std::mutex>& lock);
     bool helpOne(std::unique_lock<std::mutex>& lock);
+    void drain(std::unique_lock<std::mutex>& lock, bool includeCleanups);
 
     // Acquire mMutex internally; callers must not already hold it.
     void workerLoop(std::size_t workerIndex);
     int  wait(const NodePtr& task);
     void runTiles(TileJob& job);
 
-    // C adapters reject task/tile calls before entering these barriers; both acquire mMutex.
+    // C adapters reject scheduler callbacks before entering these barriers; both acquire mMutex.
     int waitAll();
     int releaseWorkers();
 };

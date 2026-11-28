@@ -33,7 +33,12 @@ extern "C" {
 typedef struct XFlowTaskNode* XFlowTaskHandle;
 /// Task body: return 0 on success, otherwise an error passed to dependents.
 typedef int (*XFlowTaskFn)(void* user_data);
-/// Payload cleanup callback; must not throw.
+/**
+ * @brief Payload cleanup callback. Must not throw.
+ * @note During task completion the scheduler may drop its last reference to another task and
+ *       invoke that task's deleter. Such scheduler cleanup callbacks may enqueue work and query
+ *       completed results. See au_flow_wait_task(), au_flow_wait_all(), and au_flow_release_workers().
+ */
 typedef void (*XFlowDeleterFn)(void* user_data);
 /**
  * @brief Process one tile [begin, end) of a synchronous parallel loop.
@@ -121,13 +126,12 @@ AU_API int au_flow_enqueue_task(XFlowTaskHandle task) XFLOW_NOEXCEPT;
 /**
  * @brief Wait for a task and return its final result.
  * @param task Task to wait for.
- * @return Task result; for an unsubmitted task, its saved build error or kErrorStateInvalid;
- *         otherwise a wait error.
+ * @return Task result or a wait error. An unsubmitted task returns its saved build error or kErrorStateInvalid.
  * @note Waiting is cooperative: the caller may execute other tasks that are already accepted.
  *       Waiting never enqueues its target or synchronizes device work; see the file-level completion note.
- * @note Completed tasks return their result immediately, including inside tile callbacks.
- *       For accepted but unfinished tasks, tile callbacks, the depth limit, and dependency or
- *       runtime wait cycles cause kErrorFlowWouldDeadlock instead of blocking.
+ * @note Completed tasks return their result immediately, including inside tile and scheduler cleanup callbacks.
+ *       For accepted but unfinished tasks, tile or scheduler cleanup callbacks, the depth limit, and dependency
+ *       or runtime wait cycles cause kErrorFlowWouldDeadlock instead of blocking.
  */
 AU_API int au_flow_wait_task(XFlowTaskHandle task) XFLOW_NOEXCEPT;
 
@@ -171,7 +175,7 @@ AU_API void au_flow_parallel_for(size_t range, size_t tile, XFlowTileFn fn, void
  * @brief Wait until accepted tasks and synchronous tile calls have all finished.
  * @return 0 when drained, or a wait error; task failures remain available from their handles.
  * @note Ignores unsubmitted tasks and does not wait for device work. New enqueues may extend the wait.
- *       Calling from a task or tile returns kErrorFlowWouldDeadlock.
+ *       Calling from a task, tile, or scheduler cleanup returns kErrorFlowWouldDeadlock.
  */
 AU_API int au_flow_wait_all(void) XFLOW_NOEXCEPT;
 
@@ -201,13 +205,13 @@ AU_API size_t au_flow_get_worker_count(void) XFLOW_NOEXCEPT;
 
 /**
  * @brief Drain accepted work, join all worker threads, and reset the pool to zero workers.
- * @return 0 on success; kErrorFlowWouldDeadlock if called from a task, tile, or worker;
+ * @return 0 on success; kErrorFlowWouldDeadlock if called from a scheduler callback or pool worker;
  *         kErrorStateInvalid while the runtime is shutting down; or another error if the drain fails.
- * @note First waits until no accepted tasks or active tile calls remain, then joins all workers.
- *       Unsubmitted tasks are not waited for, and task failures stay on their handles.
- *       External enqueues block during the drain; running tasks/tiles may still enqueue and
- *       extend it. After the drain the pool is empty and the next enqueue or tile call starts
- *       workers lazily. Affinity settings are preserved.
+ * @note Waits for accepted tasks, active tile calls, and cleanup performed by the scheduler
+ *       before joining workers. Unsubmitted tasks themselves are ignored, and task failures stay
+ *       on their handles. External enqueues block during the drain. Scheduler callbacks may
+ *       still enqueue and extend it. After the drain the pool is empty and the next enqueue or
+ *       tile call starts workers lazily. Affinity settings are preserved.
  *       This does not cancel tasks or wait for device work, and it does not shut down the
  *       scheduler. Task handles and results remain valid.
  *       Finish all external API calls before unloading the library.

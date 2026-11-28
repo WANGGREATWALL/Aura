@@ -357,6 +357,70 @@ TEST_F(XFlow, PayloadCleanupKeepsTaskContext)
     EXPECT_EQ(context.mChild.wait(), 0);
 }
 
+TEST_F(XFlow, DraftSuccessorCleanupCanSubmitButCannotWait)
+{
+    ASSERT_EQ(mFlow.releaseWorkers(), 0);
+    // Release/acquire gates completion until the test holds the draft's node lock.
+    std::atomic<bool> finishPredecessor{false};
+    auto              predecessor = mFlow.create(
+        [&] { return waitUntil([&] { return finishPredecessor.load(std::memory_order_acquire); }) ? 0 : 1; });
+    auto successor = mFlow.create([] { return 23; });
+
+    struct CleanupContext
+    {
+        const au::flow::Task& mPredecessor;
+        const au::flow::Task& mSuccessor;
+        au::flow::Task        mChild;
+        bool                  mArmed = false;  // Published through the draft's node lock.
+        std::atomic<bool>     mFinished{false};
+    } context{predecessor, successor, au::flow::Task()};
+
+    au::flow::Task draft(au_flow_create_task(
+        "draft-successor", [](void*) { return 0; }, &context,
+        [](void* data) {
+            auto& state = *static_cast<CleanupContext*>(data);
+            if (!state.mArmed)
+                return;
+            auto&      flow        = au::flow::Flow::get();
+            const auto unsubmitted = flow.create([] {});
+            EXPECT_EQ(unsubmitted.wait(), au::err::kErrorStateInvalid);
+            EXPECT_EQ(unsubmitted.precede(unsubmitted), au::err::kErrorFlowCycleDetected);
+            EXPECT_EQ(unsubmitted.wait(), au::err::kErrorFlowCycleDetected);
+            EXPECT_EQ(state.mPredecessor.wait(), 0);
+            EXPECT_EQ(state.mSuccessor.wait(), au::err::kErrorFlowWouldDeadlock);
+            EXPECT_EQ(flow.waitAll(), au::err::kErrorFlowWouldDeadlock);
+            EXPECT_EQ(flow.releaseWorkers(), au::err::kErrorFlowWouldDeadlock);
+            state.mChild = flow.enqueue([] { return 42; });
+            // Keep the closing state set until the callback has submitted its child.
+            state.mFinished.store(true, std::memory_order_release);
+        }));
+    ASSERT_TRUE(draft.valid());
+    ASSERT_EQ(predecessor.precede(draft), 0);
+    ASSERT_EQ(predecessor.precede(successor), 0);
+    ASSERT_TRUE(mFlow.enqueue(successor).valid());
+
+    {
+        ScopedClosingState                    closing(true);
+        auto&                                 node = draft.nativeHandle()->mStorage;
+        std::weak_ptr<au::flow::detail::Node> weak = draft.nativeHandle()->mNode;
+        {
+            // Stop propagation after it promotes the weak draft link, before it updates the draft.
+            std::unique_lock<std::mutex> lock(node.mMutex);
+            finishPredecessor.store(true, std::memory_order_release);
+            const bool pinned = waitUntil([&] { return weak.use_count() == 2; });
+            EXPECT_TRUE(pinned);
+            if (pinned) {
+                context.mArmed = true;
+                draft          = au::flow::Task();
+            }
+        }
+        EXPECT_TRUE(waitUntil([&] { return context.mFinished.load(std::memory_order_acquire); }));
+    }
+    EXPECT_EQ(mFlow.releaseWorkers(), 0);
+    EXPECT_EQ(successor.wait(), 23);
+    EXPECT_EQ(context.mChild.wait(), 42);
+}
+
 TEST_F(XFlow, CompletedDependenciesDoNotRetainHistory)
 {
     std::array<std::weak_ptr<au::flow::detail::Node>, 64> window;
@@ -385,14 +449,31 @@ TEST_F(XFlow, CompletedDependenciesDoNotRetainHistory)
     for (const auto& weak : window)
         EXPECT_TRUE(weak.expired());
 
-    auto&             core = au::flow::detail::core();
-    std::atomic<bool> destroyed{false};
-    DrainTasksOnExit  cleanupDrain;
-    auto              destroyUpstream = [&](au::flow::detail::Node* node) {
+    auto&                    core = au::flow::detail::core();
+    std::atomic<bool>        cleaning{false};
+    std::atomic<bool>        destroyed{false};
+    std::atomic<std::size_t> tileElements{0};
+    std::atomic<bool>        childRan{false};
+    auto                     destroyUpstream = [&](au::flow::detail::Node* node) {
         // Reentering the scheduler would deadlock if the last owner died under its lock.
         {
             std::lock_guard<std::mutex> lock(core.mMutex);
+            EXPECT_TRUE(core.mAccepted.empty());  // The successor has already been unlinked.
         }
+        cleaning.store(true, std::memory_order_release);
+        EXPECT_TRUE(waitUntil([&] {
+            std::lock_guard<std::mutex> lock(core.mMutex);
+            return core.mReleasing;
+        }));
+        {
+            std::lock_guard<std::mutex> lock(core.mMutex);
+            EXPECT_FALSE(core.mStop);
+        }
+        mFlow.parallelFor(6, 2, [&](std::size_t begin, std::size_t end) {
+            // Count elements processed across the caller and helpers.
+            tileElements.fetch_add(end - begin, std::memory_order_relaxed);
+        });
+        EXPECT_TRUE(mFlow.enqueue([&] { childRan.store(true, std::memory_order_relaxed); }).valid());
         delete node;
         destroyed.store(true, std::memory_order_release);
     };
@@ -402,10 +483,16 @@ TEST_F(XFlow, CompletedDependenciesDoNotRetainHistory)
         std::lock_guard<std::mutex> lock(core.mMutex);
         ASSERT_EQ(core.addDependency(upstream, successor.nativeHandle()->mNode), 0);
         ASSERT_EQ(core.submit(successor.nativeHandle()->mNode), 0);
+        // The graph retains upstream until the worker drops the successor's predecessor list.
+        upstream.reset();
     }
-    upstream.reset();
+    EXPECT_TRUE(waitUntil([&] { return cleaning.load(std::memory_order_acquire); }));
+    EXPECT_EQ(mFlow.releaseWorkers(), 0);
     EXPECT_EQ(successor.wait(), 0);
-    EXPECT_TRUE(waitUntil([&] { return destroyed.load(std::memory_order_acquire); }));
+    EXPECT_TRUE(destroyed.load(std::memory_order_acquire));
+    EXPECT_EQ(tileElements.load(std::memory_order_relaxed), 6u);
+    EXPECT_TRUE(childRan.load(std::memory_order_relaxed));
+    EXPECT_EQ(mFlow.workerCount(), 0u);
 }
 
 TEST_F(XFlow, FailedResultsDoNotOwnNodes)
@@ -1305,6 +1392,94 @@ TEST_F(XFlow, ReleaseWorkersAndRespawn)
 }
 
 // Synchronous tiles and affinity
+
+TEST_F(XFlow, TilePublicationWakesWorkerWithOtherWaiters)
+{
+    ASSERT_EQ(mFlow.releaseWorkers(), 0);
+    auto&             core = au::flow::detail::core();
+    std::atomic<bool> blockerRunning{false};
+    std::atomic<bool> finishBlocker{false};
+    DrainTasksOnExit  drain;
+    const auto        blocker = mFlow.enqueue([&] {
+        blockerRunning.store(true, std::memory_order_release);
+        return waitUntil([&] { return finishBlocker.load(std::memory_order_acquire); }) ? 0 : 1;
+    });
+    ASSERT_TRUE(waitUntil([&] { return blockerRunning.load(std::memory_order_acquire); }));
+
+    std::array<std::thread, 4> waiters;
+    std::size_t                waiting       = 0;
+    bool                       finishWaiters = false;
+    for (auto& waiter : waiters) {
+        waiter = std::thread([&] {
+            std::unique_lock<std::mutex> lock(core.mMutex);
+            ++waiting;
+            // These waiters compete for notifications but have no work to take.
+            core.mChanged.wait(lock, [&] { return finishWaiters; });
+        });
+    }
+    EXPECT_TRUE(waitUntil([&] {
+        std::lock_guard<std::mutex> lock(core.mMutex);
+        return waiting == waiters.size();
+    }));
+    {
+        std::lock_guard<std::mutex> lock(core.mMutex);
+        core.growWorkers();
+    }
+    EXPECT_TRUE(waitUntil([&] {
+        std::lock_guard<std::mutex> lock(core.mMutex);
+        return core.mIdleWorkerCount == 1;
+    }));
+
+    std::atomic<bool> helped{false};
+    mFlow.parallelFor(2, 1, [&](std::size_t, std::size_t, std::size_t worker) {
+        if (worker)
+            helped.store(true, std::memory_order_release);
+        else
+            EXPECT_TRUE(waitUntil([&] { return helped.load(std::memory_order_acquire); }));
+    });
+    EXPECT_TRUE(helped.load(std::memory_order_acquire));
+    EXPECT_EQ(mFlow.workerCount(), 2u);  // A sleeping worker was sufficient.
+
+    {
+        std::lock_guard<std::mutex> lock(core.mMutex);
+        finishWaiters = true;
+        core.mChanged.notify_all();
+    }
+    finishBlocker.store(true, std::memory_order_release);
+    for (auto& waiter : waiters)
+        waiter.join();
+    EXPECT_EQ(blocker.wait(), 0);
+    EXPECT_EQ(mFlow.releaseWorkers(), 0);
+}
+
+TEST_F(XFlow, TileHelpersGrowOnDemand)
+{
+    ASSERT_EQ(mFlow.releaseWorkers(), 0);
+    mFlow.parallelFor(2, 1, [](std::size_t, std::size_t) {});
+    ASSERT_EQ(mFlow.workerCount(), 1u);
+
+    auto& core = au::flow::detail::core();
+    ASSERT_TRUE(waitUntil([&] {
+        std::lock_guard<std::mutex> lock(core.mMutex);
+        return core.mIdleWorkerCount == 1;
+    }));
+
+    std::array<bool, au::flow::detail::kMaxWorkers + 1> visited{};
+    std::atomic<std::size_t>                            helpers{0};
+    mFlow.parallelFor(100, 1, [&](std::size_t, std::size_t, std::size_t worker) {
+        if (visited[worker])
+            return;
+        visited[worker] = true;  // Each lane has its own slot.
+        if (worker)
+            // Only the helper count is shared, with no data published alongside it.
+            helpers.fetch_add(1, std::memory_order_relaxed);
+        EXPECT_TRUE(
+            waitUntil([&] { return helpers.load(std::memory_order_relaxed) == au::flow::detail::kMaxTileHelpers; }));
+    });
+    EXPECT_EQ(helpers.load(std::memory_order_relaxed), au::flow::detail::kMaxTileHelpers);
+    EXPECT_EQ(mFlow.workerCount(), au::flow::detail::kMaxTileHelpers);
+    EXPECT_EQ(mFlow.releaseWorkers(), 0);
+}
 
 TEST_F(XFlow, TileWorkerIndex)
 {
