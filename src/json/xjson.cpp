@@ -267,19 +267,27 @@ std::string XJson::dump(int indent) const
 {
     if (!isValid())
         return "{}";
-    char*       str = indent > 0 ? cJSON_Print(mRoot) : cJSON_PrintUnformatted(mRoot);
-    std::string result(str);
-    cJSON_free(str);
-    return result;
+
+    // Both cJSON print functions return a heap buffer owned by the caller.
+    char* printed = indent > 0 ? cJSON_Print(mRoot) : cJSON_PrintUnformatted(mRoot);
+    if (printed == nullptr) {
+        return std::string();
+    }
+
+    std::string content = printed;
+    cJSON_free(printed);
+    return content;
 }
 
 int XJson::save(const std::string& filename, int indent) const
 {
-    std::string   content = dump(indent);
+    const std::string content = dump(indent);
+    XCHECK_WITH_RET(!content.empty(), au::err::kErrorNoMemory);
+
     std::ofstream ofs(filename);
-    XCHECK_WITH_RET(ofs.is_open(), err::kErrorOpenFailed);
+    XCHECK_WITH_RET(ofs.is_open(), au::err::kErrorOpenFailed);
     ofs << content;
-    return err::kSuccess;
+    return au::err::kSuccess;
 }
 
 }  // namespace json
