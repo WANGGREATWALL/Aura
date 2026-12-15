@@ -154,10 +154,11 @@ int XJson::parseFile(const std::string& filename)
 
 int XJson::parseString(const std::string& str)
 {
-    mRoot = cJSON_Parse(str.c_str());
-    XCHECK_WITH_MSG(mRoot != nullptr, err::kErrorBadFormat, "JSON parse error before: '%s'", cJSON_GetErrorPtr());
+    // Pass the known byte count so cJSON does not need to scan the input with strlen().
+    mRoot = cJSON_ParseWithLength(str.data(), str.size());
+    XCHECK_WITH_MSG(mRoot != nullptr, au::err::kErrorBadFormat, "JSON parse error before: '%s'", cJSON_GetErrorPtr());
     mOwned = true;
-    return err::kSuccess;
+    return au::err::kSuccess;
 }
 
 void XJson::clear()
